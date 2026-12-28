@@ -27,15 +27,15 @@ Two questions decide what a client may use:
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"hello","params":{}}
-{"jsonrpc":"2.0","id":1,"result":{"generation":1,"version":"0.1.22-followcat.1",
+{"jsonrpc":"2.0","id":1,"result":{"generation":1,"version":"0.1.23-followcat.1",
   "features":["framed","attach","events","status","shell","resize_notifications",
-              "automatic_input","os_hostname","quiet_human_release",
+              "automatic_input","os_hostname","quiet_human_release","size_control",
               "repository_facts","record_activity","restart_environment",
-              "put_chunks","ended_by"]}}
+              "put_chunks","ended_by","network","network_stream_v1"]}}
 ```
 
 A version check is *not* a capability check: the fork suffix
-(`0.1.22-followcat.1`) says this is a fork, not which facts it publishes.
+(`0.1.23-followcat.1`) says this is a fork, not which facts it publishes.
 Ordinary upgrades use `hello`/`server.status` versions, as on official hc.
 
 
@@ -101,6 +101,8 @@ instead of DATA:
 
 Send keys on channel 3 with frame kind 7 (`wire::QUIET_HUMAN_RELEASE`).
 `observe: true` never qualifies; a false or absent result means use DATA.
+Upstream's `size_control` also uses frame kind 7 in the opposite direction
+(core to viewer), so both capabilities coexist on the same connection.
 
 **Since:** `0.1.17-followcat.9`.
 
@@ -155,7 +157,7 @@ handshake, qualified by line state.
 
 ```json
 {"jsonrpc":"2.0","id":4,"method":"server.status","params":{}}
-{"jsonrpc":"2.0","id":4,"result":{"core":{"id":"…","name":"work","hostname":"box-a.example"},"version":"0.1.22-followcat.1"}}
+{"jsonrpc":"2.0","id":4,"result":{"core":{"id":"…","name":"work","hostname":"box-a.example"},"version":"0.1.23-followcat.1"}}
 ```
 
 **Since:** `0.1.17-followcat.9`.
@@ -315,8 +317,8 @@ answers.
 
 ## Fork versioning and updates
 
-**What it is:** this build's version is `0.1.22-followcat.1`: upstream's
-`0.1.22` plus a fork suffix. The suffix works everywhere the version appears
+**What it is:** this build's version is `0.1.23-followcat.1`: upstream's
+`0.1.23` plus a fork suffix. The suffix works everywhere the version appears
 (`hc --version`, `server.status`, `hello`) and in `hc update --from <binary>`.
 
 **How to call it:** read any version field and look for a `-followcat.N`

@@ -110,7 +110,15 @@ while True: time.sleep(1)
             login_session: None,
             draining: false,
             previous: "crash".into(),
-            terminals: vec![proto::HeldTerminal { id, pid: 4321, cols: 80, rows: 24, exit: None }],
+            terminals: vec![proto::HeldTerminal {
+                id,
+                pid: 4321,
+                cols: 80,
+                rows: 24,
+                exit: None,
+                raw_offset: 0,
+                saved_offset: 0,
+            }],
         };
         let mut answer = proto::json_frame(proto::WELCOME, 0, &welcome);
         answer.extend(proto::frame(proto::TAIL, id, b"WORKING NOW\r\n"));
@@ -124,7 +132,7 @@ while True: time.sleep(1)
         let terminal = pty.clone();
         let server = std::thread::spawn(move || {
             let accept = || {
-                let (mut stream, _) = listener.accept().ok()?;
+                let mut stream = listener.incoming().next()?.ok()?;
                 sockets.lock().unwrap().push(stream.try_clone().ok()?);
                 proto::read(&mut stream).ok()??;
                 Some(stream)

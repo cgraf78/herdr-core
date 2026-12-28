@@ -14,7 +14,15 @@ fn detaching_holder(returns: bool) -> (Arc<Core>, PathBuf, u32, mpsc::Sender<()>
         login_session: None,
         draining: false,
         previous: "crash".into(),
-        terminals: vec![proto::HeldTerminal { id, pid: 4321, cols: 80, rows: 24, exit: None }],
+        terminals: vec![proto::HeldTerminal {
+            id,
+            pid: 4321,
+            cols: 80,
+            rows: 24,
+            exit: None,
+            raw_offset: 0,
+            saved_offset: 0,
+        }],
     };
     let mut answer = proto::json_frame(proto::WELCOME, 0, &welcome);
     answer.extend(proto::frame(proto::TAIL, id, b"WORKING NOW\r\n"));
@@ -23,7 +31,7 @@ fn detaching_holder(returns: bool) -> (Arc<Core>, PathBuf, u32, mpsc::Sender<()>
     let (act, actions) = mpsc::channel();
     let (ready, waiting) = mpsc::channel();
     std::thread::spawn(move || {
-        let (mut first, _) = listener.accept().unwrap();
+        let mut first = listener.incoming().next().unwrap().unwrap();
         proto::read(&mut first).unwrap();
         io::Write::write_all(&mut first, &answer).unwrap();
         actions.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -33,13 +41,13 @@ fn detaching_holder(returns: bool) -> (Arc<Core>, PathBuf, u32, mpsc::Sender<()>
         if !returns {
             // The second handshake fails: programs stay live, gated, until
             // an observed exit or the existing lost/finish path accounts them.
-            let (mut second, _) = listener.accept().unwrap();
+            let mut second = listener.incoming().next().unwrap().unwrap();
             proto::read(&mut second).unwrap();
             io::Write::write_all(&mut second, &GARBAGE).unwrap();
             ready.send(()).unwrap();
             return;
         }
-        let (mut second, _) = listener.accept().unwrap();
+        let mut second = listener.incoming().next().unwrap().unwrap();
         proto::read(&mut second).unwrap();
         ready.send(()).unwrap();
         actions.recv_timeout(Duration::from_secs(5)).unwrap();

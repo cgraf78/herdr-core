@@ -23,11 +23,11 @@ pub struct Config {
     /// Seconds an unfinished draft holds sends and notes after the last key (default 60); 0 disables it.
     #[serde(default, deserialize_with = "seconds")]
     pub draft_wait: Option<Duration>,
-    /// Size of a terminal nobody is typing in, `COLSxROWS` (default 200x120).
+    /// Initial size for terminals started without a size, `COLSxROWS` (default 200x120).
     pub headless: Option<String>,
     /// Scrollback kept per live terminal, in MB (default 5).
     pub history_mb: Option<f64>,
-    /// After a kept program is lost, show its last saved screen above the new shell (default off).
+    /// After a kept program is lost, show its last saved screen above its replacement (default off).
     pub restore_screen: Option<bool>,
     /// Where the core listens (default under $XDG_RUNTIME_DIR). `HC_SOCKET` wins.
     pub socket: Option<String>,
@@ -38,6 +38,8 @@ pub struct Config {
     /// Screen-detected status: `enabled` and an optional agent allowlist.
     /// Overrides live in `detect/*.toml` beside this file.
     pub detect: Option<crate::detect::Limits>,
+    /// Hosted Herdr Cloud control plane URL (default https://cloud.herdr.dev).
+    pub cloud_url: Option<String>,
 }
 
 fn seconds<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Duration>, D::Error> {
@@ -75,6 +77,15 @@ impl Config {
 
     pub fn history_bytes(&self) -> usize {
         (self.history_mb.unwrap_or(5.0).max(0.0) * 1024.0 * 1024.0) as usize
+    }
+
+    pub fn cloud_url(&self) -> String {
+        self.cloud_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(crate::network::DEFAULT_CLOUD_URL)
+            .to_string()
     }
 }
 

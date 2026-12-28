@@ -15,7 +15,7 @@ pub struct Foreground {
     /// Its name as the OS has it (`node`, `vim`, `sh`).
     pub name: String,
     pub argv: Vec<String>,
-    /// Its working directory now (resolved by the OS).
+    /// Its working directory (from the OS, or a terminal report if access is denied).
     pub cwd: String,
     /// Linux process start ticks: an internal incarnation stamp, never wire data.
     #[serde(skip)]
@@ -44,6 +44,10 @@ pub fn about(pid: i32) -> Option<Foreground> {
     crate::platform::observe_foreground(pid).ok().flatten()
 }
 
+pub(crate) fn process_cwd(pid: i32) -> Option<String> {
+    crate::platform::process_cwd(pid)
+}
+
 fn shell_root(root: &Foreground) -> bool {
     // Command and script wrappers can share their foreground group with a live agent.
     if root.argv.iter().skip(1).any(|arg| {
@@ -55,22 +59,69 @@ fn shell_root(root: &Foreground) -> bool {
     }
     let program =
         if root.name.is_empty() { root.argv.first().map(String::as_str).unwrap_or_default() } else { &root.name };
-    let name = program.rsplit('/').next().unwrap_or(program);
-    matches!(name, "sh" | "bash" | "zsh" | "fish" | "nu" | "dash" | "ksh" | "tcsh")
+    let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    let lower = name.to_ascii_lowercase();
+    let base = lower.strip_suffix(".exe").unwrap_or(&lower);
+    matches!(base, "sh" | "bash" | "zsh" | "fish" | "nu" | "dash" | "ksh" | "tcsh" | "pwsh" | "powershell" | "cmd")
+}
+
+fn reported_directory(report: &str, hostname: &str) -> Option<String> {
+    let (uri, escaped) = match report.split_once(':')? {
+        ("file", uri) => (uri, true),
+        ("kitty-shell-cwd", uri) => (uri, false),
+        _ => return None,
+    };
+    let path = if let Some(uri) = uri.strip_prefix("//") {
+        let (host, path) = uri.split_at(uri.find('/')?);
+        if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") && !host.eq_ignore_ascii_case(hostname) {
+            return None;
+        }
+        path
+    } else {
+        uri
+    };
+    if !path.starts_with('/') {
+        return None;
+    }
+
+    let path = if escaped {
+        let mut bytes = path.bytes();
+        let mut decoded = Vec::with_capacity(path.len());
+        while let Some(b) = bytes.next() {
+            decoded.push(match b {
+                b'%' => {
+                    let hi = char::from(bytes.next()?).to_digit(16)?;
+                    let lo = char::from(bytes.next()?).to_digit(16)?;
+                    ((hi << 4) | lo) as u8
+                }
+                b'?' | b'#' => return None,
+                _ => b,
+            });
+        }
+        String::from_utf8(decoded).ok()?
+    } else {
+        path.to_owned()
+    };
+    (!path.starts_with("//") && !path.chars().any(char::is_control)).then_some(path)
 }
 
 impl Core {
     /// Keeps every live terminal's `foreground` current, with an event on each change.
     pub async fn watch_foreground(self: Arc<Self>) {
         let ms = std::env::var("HC_FOREGROUND_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(500);
+        let hostname = crate::platform::hostname();
         loop {
             tokio::time::sleep(Duration::from_millis(ms)).await;
             let live: Vec<u32> = self.lock().reg.terminals.values().filter(|t| t.is_live()).map(|t| t.id()).collect();
             for id in live {
+                self.reconcile_resume(id);
                 let generation = self.lock().screen_status.get(&id).map_or(0, |w| w.generation);
                 let observation = match self.foreground(id).await {
                     Some(pgid) => {
-                        let result = crate::platform::observe_foreground(pgid);
+                        let result = crate::platform::observe_foreground_with_cwd(pgid, || {
+                            let st = self.lock();
+                            reported_directory(st.screens.get(&id)?.reported_pwd()?, &hostname)
+                        });
                         #[cfg(test)]
                         if result.is_err() {
                             self.observations.foreground_read_errors.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -136,6 +187,34 @@ mod tests {
 
     fn root(shell: &str, argv: Vec<String>) -> Foreground {
         Foreground { pid: 1, name: shell.into(), argv, cwd: "/".into(), started: None, agent: None }
+    }
+
+    #[test]
+    fn directory_reports_accept_local_absolute_paths_only() {
+        for (report, path) in [
+            ("file:/tmp", "/tmp"),
+            ("file:///", "/"),
+            ("file://LOCALHOST/tmp/a%20b%23c", "/tmp/a b#c"),
+            ("file://host/tmp/%C3%A9", "/tmp/\u{e9}"),
+            ("kitty-shell-cwd://host/tmp/a%20b#c", "/tmp/a%20b#c"),
+        ] {
+            assert_eq!(reported_directory(report, "host").as_deref(), Some(path), "{report}");
+        }
+        for report in [
+            "",
+            "https://host/tmp",
+            "file://elsewhere/tmp",
+            "file://host",
+            "file:relative/path",
+            "file:///tmp?query",
+            "file:///tmp#fragment",
+            "file:///%2Felsewhere/tmp",
+            "file:///tmp/%00",
+            "file:///tmp/%A",
+            "file:///tmp/%FF",
+        ] {
+            assert_eq!(reported_directory(report, "host"), None, "{report}");
+        }
     }
 
     #[test]

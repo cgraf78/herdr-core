@@ -8,9 +8,12 @@ pub(super) fn refresh(core: &Core, id: &str, hello: &Value) {
     let hostname = hello["core"]["hostname"].as_str().filter(|s| !s.is_empty()).map(String::from);
     let version = hello["version"].as_str().unwrap_or(&saved.version).to_string();
     if saved.hostname != hostname || saved.version != version {
+        let persist = !saved.is_network();
         saved.hostname = hostname;
         saved.version = version;
-        core.save_machines(&st);
+        if persist {
+            core.save_machines(&st);
+        }
     }
 }
 
@@ -72,7 +75,14 @@ mod tests {
             let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
             let result = runtime.block_on(async {
                 serving.output(&mut serving.lock(), id, b"alive\r\n\x1b]7501;state=working\x1b\\");
-                let call = crate::api::Call { core: &serving, conn: None, plain: None, peer: None };
+                let call = crate::api::Call {
+                    core: &serving,
+                    conn: None,
+                    peer: None,
+                    plain: None,
+                    client_peer: None,
+                    can_wait: true,
+                };
                 let record = crate::api::dispatch(&call, "terminal.get", json!({"terminal":"t1"})).await.unwrap();
                 let status = crate::api::dispatch(&call, "server.status", json!({})).await.unwrap();
                 record["status"]["state"] == "working"

@@ -12,7 +12,7 @@ mod fresh_foreground;
 /// leaves, exactly like `on_fake_holder`.
 #[cfg(unix)]
 fn adopt_onto(core: &Arc<Core>, root: &std::path::Path, id: u32, previous: &str, tail: &[u8]) {
-    let held = proto::HeldTerminal { id, pid: 4321, cols: 80, rows: 24, exit: None };
+    let held = proto::HeldTerminal { id, pid: 4321, cols: 80, rows: 24, exit: None, raw_offset: 0, saved_offset: 0 };
     let welcome = proto::Welcome {
         version: proto::VERSION,
         instance: "fake".into(),
@@ -54,7 +54,7 @@ fn restart_on_fake_holder(
     tail: &[u8],
     foreground: Option<i32>,
 ) -> Arc<Core> {
-    let held = proto::HeldTerminal { id, pid: 4321, cols: 80, rows: 24, exit: None };
+    let held = proto::HeldTerminal { id, pid: 4321, cols: 80, rows: 24, exit: None, raw_offset: 0, saved_offset: 0 };
     let welcome = proto::Welcome {
         version: proto::VERSION,
         instance: "fake".into(),
@@ -629,7 +629,7 @@ async fn restart_and_handover_freeze_detection() {
     let (core, root) = test_core();
     let (id, _frames) = screen_agent(&core, "devin");
     core.output(&mut core.lock(), id, b"NEED YES\r\n");
-    let call = crate::api::Call { core: &core, conn: None, plain: None, peer: None };
+    let call = crate::api::Call { core: &core, conn: None, peer: None, plain: None, client_peer: None, can_wait: true };
     crate::api::dispatch(&call, "server.restart", json!({})).await.unwrap();
     assert!(core.restart.load(std::sync::atomic::Ordering::SeqCst));
     {

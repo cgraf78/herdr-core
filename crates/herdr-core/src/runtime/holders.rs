@@ -1,8 +1,10 @@
 //! Holder startup, adoption and relinking; behavior shared by live cores.
 
 use super::*;
+use std::io::{BufRead, BufReader};
 
 impl Core {
+    /// A holder of our build for new terminals, started if there is none.
     pub async fn ensure_holder(self: &Arc<Self>) -> io::Result<()> {
         let core = self.clone();
         tokio::task::spawn_blocking(move || core.start_holder()).await.map_err(io::Error::other)?
@@ -21,7 +23,9 @@ impl Core {
             format!("{}{}.sock", self.holder_prefix(), &crate::platform::random_hex()[..crate::paths::HOLDER_ID]);
         crate::client::spawn_detached(&self.paths, &["hold", "--socket", &socket], "holder.log")?;
         let stream = crate::client::wait_for_socket(socket.as_ref(), "holder").map_err(io::Error::other)?;
-        self.take_over(stream, true, socket.as_ref(), None).map(drop)
+        self.take_over(stream, true, socket.as_ref(), None)?
+            .ok_or_else(|| io::Error::other("holder socket is a core endpoint"))
+            .map(drop)
     }
 
     /// Holder sockets are `<session>.holder.<id>.sock`, next to `<session>.holder.sock`
@@ -35,24 +39,36 @@ impl Core {
     /// runs any more ended with it (a reboot, a killed holder).
     pub(super) fn attach_all(self: &Arc<Self>) -> io::Result<()> {
         let prefix = self.holder_prefix();
-        let dir = self.paths.holder_socket.parent().expect("socket has a dir");
-        let mut sockets: Vec<PathBuf> = std::fs::read_dir(dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                let p = p.display().to_string();
-                p == self.paths.holder_socket.display().to_string() || (p.starts_with(&prefix) && p.ends_with(".sock"))
-            })
-            .collect();
-        sockets.sort();
+        let sockets = platform::holder_endpoints(&self.paths.holder_socket, &prefix)?;
         let mut adopted = HashSet::new();
         for socket in sockets {
-            match platform::connect(&socket) {
-                Ok(stream) => adopted.extend(self.take_over(stream, false, &socket, None)?),
-                Err(_) => {
-                    platform::remove_endpoint(&socket); // its holder is gone
+            let connected = match platform::connect(&socket) {
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::TimedOut
+                            | io::ErrorKind::Interrupted
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::UnexpectedEof
+                    ) =>
+                {
+                    std::thread::sleep(Duration::from_millis(50));
+                    platform::connect(&socket)
+                }
+                other => other,
+            };
+            match connected {
+                Ok(stream) => adopted.extend(self.take_over(stream, false, &socket, None)?.unwrap_or_default()),
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+                    ) =>
+                {
+                    platform::remove_endpoint(&socket); // holder is gone or stale port reused
+                }
+                Err(err) => {
+                    eprintln!("core: kept holder endpoint {} after transient error: {err}", socket.display());
                 }
             }
         }
@@ -68,6 +84,10 @@ impl Core {
             .filter(|t| t.is_live() && !(t.program_lost() && t.holder.is_none()) && !adopted.contains(&t.id()))
             .map(|t| t.id())
             .collect();
+        holder_log::startup(&st.reg, &lost);
+        let State { reg, holders, disconnected, .. } = &mut *st;
+        reg.holder_pids
+            .retain(|id, _| disconnected.contains_key(id) || holders.iter().any(|link| &link.instance == id));
         for id in lost {
             self.record_finish(&mut st, id, Exit { code: None, signal: None }, "stopped_by_restart");
         }
@@ -81,12 +101,17 @@ impl Core {
         self.sweep_in_background(leftovers.filter_map(|t| t.scope.clone()).collect());
         crate::exec::sweep_leftovers(&self.paths.state);
         crate::put::sweep(&self.paths.state);
+        // Waits don't survive a core restart, so nothing can still hold these results.
+        let removed: Vec<_> = st.reg.terminals.values().filter(|t| t.rm && !t.is_live()).map(|t| t.id()).collect();
+        for id in removed {
+            self.remove(&mut st, id);
+        }
         self.prune(&mut st);
         self.save(&st);
         Ok(())
     }
 
-    /// Takes over one holder and adopts what it runs; returns the adopted ids.
+    /// Takes over one holder and adopts what it runs; a core endpoint is skipped.
     /// `answered` is dropped once the holder's welcome and tails are in.
     pub(super) fn take_over(
         self: &Arc<Self>,
@@ -94,18 +119,24 @@ impl Core {
         require_current: bool,
         path: &std::path::Path,
         answered: Option<mpsc::Sender<()>>,
-    ) -> io::Result<Vec<u32>> {
-        std::io::Write::write_all(
-            &mut stream,
-            &proto::json_frame(proto::HELLO, 0, &proto::Hello { version: proto::VERSION }),
-        )?;
-        let welcome: proto::Welcome = match proto::read(&mut stream)? {
+    ) -> io::Result<Option<Vec<u32>>> {
+        let mut hello = serde_json::to_vec(&proto::Hello { version: proto::VERSION, tail_offsets: true })?;
+        // Trailing JSON whitespace lets an aliased line-based core reply without changing holder compatibility.
+        if platform::HOLDER_CAN_ALIAS_CORE {
+            hello.push(b'\n');
+        }
+        std::io::Write::write_all(&mut stream, &proto::frame(proto::HELLO, 0, &hello))?;
+        let mut reader = BufReader::with_capacity(64 << 10, stream);
+        if platform::HOLDER_CAN_ALIAS_CORE && reader.fill_buf()?.starts_with(b"{") {
+            return Ok(None);
+        }
+        let welcome: proto::Welcome = match proto::read(&mut reader)? {
             Some((proto::WELCOME, _, payload)) => proto::parse(&payload)?,
             _ => return Err(io::Error::other("holder sent no welcome")),
         };
         let mut tails = HashMap::new();
         for _ in &welcome.terminals {
-            match proto::read(&mut stream)? {
+            match proto::read(&mut reader)? {
                 Some((proto::TAIL, id, bytes)) => tails.insert(id, bytes),
                 _ => return Err(io::Error::other("holder sent no tail")),
             };
@@ -128,14 +159,14 @@ impl Core {
             );
         }
         if require_current && !current {
-            io::Write::write_all(&mut stream, &proto::frame(proto::DRAIN, 0, &[]))?;
+            io::Write::write_all(reader.get_mut(), &proto::frame(proto::DRAIN, 0, &[]))?;
             return Err(io::Error::other(format!(
                 "holder build {} / login {:?} is not current for core build {build} / login {:?} (draining={})",
                 welcome.build, welcome.login_session, self.login_session, welcome.draining
             )));
         }
         let (writer, frames) = mpsc::channel::<Vec<u8>>();
-        let mut socket = stream.try_clone()?;
+        let mut socket = reader.get_ref().try_clone()?;
         std::thread::spawn(move || {
             for frame in frames {
                 if io::Write::write_all(&mut socket, &frame).is_err() {
@@ -152,19 +183,23 @@ impl Core {
         let (adopted, nudge) = {
             let mut st = self.lock();
             st.disconnected.remove(&welcome.instance);
+            st.reg.holder_pids.insert(welcome.instance.clone(), welcome.pid);
             st.holders.push(link);
             let adopted = self.adopt(&mut st, &welcome, tails);
             self.save(&st);
             adopted
         };
+        for &id in &adopted {
+            self.reconcile_resume(id);
+        }
         let core = self.clone();
         let (instance, path) = (welcome.instance, path.to_path_buf());
-        std::thread::spawn(move || core.read_holder(stream, instance, path));
+        std::thread::spawn(move || core.read_holder(reader, instance, path));
         if !nudge.is_empty() {
             let core = self.clone();
             std::thread::spawn(move || core.nudge(nudge));
         }
-        Ok(adopted)
+        Ok(Some(adopted))
     }
 
     /// Matches saved records with what one holder runs. Returns the adopted ids,
@@ -210,6 +245,10 @@ impl Core {
                 }
             }
             let tail = tails.remove(&id).unwrap_or_default();
+            if let Some(resume) = &mut st.reg.terminals.get_mut(&id).expect("adopted").resume {
+                resume.adopt(h.pid, h.raw_offset);
+                self.resume_output(st, id, &tail, now_ms());
+            }
             let saved = if handover {
                 self.take_saved_screen(id)
             } else {
@@ -218,9 +257,13 @@ impl Core {
             };
             let exact = saved.is_some();
             let mut screen = saved.unwrap_or_else(|| Screen::new(h.cols, h.rows, self.history_bytes()));
+            screen.set_xtversion(&st.reg.terminals[&id].identity);
+            let replay_from =
+                if exact { h.saved_offset.saturating_sub(h.raw_offset).min(tail.len() as u64) as usize } else { 0 };
             // Through a relay, like live output, so requests the screen doesn't keep are seen.
             let mut relay = Relay::default();
-            relay.feed(&mut screen, &tail);
+            relay.win32_input = st.reg.terminals[&id].win32_input;
+            relay.feed(&mut screen, &tail[replay_from..]);
             relay.flush(&mut screen);
             // After a handover the tail is new output nobody answered yet; after a
             // crash it was answered long ago and replies would be typed as garbage.
@@ -230,11 +273,8 @@ impl Core {
             }
             let reports = screen.take_status_reports();
             let rec = st.reg.terminals.get_mut(&id).expect("live id");
-            screen.set_xtversion(&rec.identity);
             rec.title = screen.title();
-            if let Some(on) = relay.win32_input {
-                rec.win32_input = on;
-            }
+            rec.win32_input = relay.win32_input;
             st.screens.insert(id, screen);
             st.relays.remove(&id); // half a sequence from the old link must not prefix the new
             rec.pid = Some(h.pid);
@@ -253,7 +293,8 @@ impl Core {
                 // A crash tail repeats reports we already counted: take its final word,
                 // but count at most the one turn that may have ended while we were down.
                 let (turn, was, since) = (rec.turn, rec.status.as_ref().map(|s| s.state.clone()), rec.status_ms);
-                let prior = (rec.status.clone(), rec.records.clone(), rec.reported);
+                let facts = |t: &crate::terminals::Terminal| (t.status.clone(), t.records.clone(), t.reported);
+                let heard = facts(rec);
                 for r in &reports {
                     crate::status::apply(rec, r);
                 }
@@ -265,7 +306,8 @@ impl Core {
                 // Only a changed final word/turn proves new activity in a crash replay.
                 // A repeated done, or done -> idle, entirely during downtime can remain unobservable.
                 let root_report = rec.turn != turn || now != was;
-                let status = prior != (rec.status.clone(), rec.records.clone(), rec.reported);
+                // Subscribers hear the final facts once, and only if the replay changed them.
+                let status = facts(rec) != heard;
                 self.status_changed_observed(
                     st,
                     id,
@@ -302,7 +344,7 @@ impl Core {
     }
 
     /// Resize down and back so full-screen programs repaint.
-    pub(super) fn nudge(&self, terminals: Vec<(u32, u16, u16)>) {
+    fn nudge(&self, terminals: Vec<(u32, u16, u16)>) {
         let send = |id, cols, rows| {
             if let Some(link) = self.lock().link(id) {
                 link.send(&proto::json_frame(proto::RESIZE, id, &proto::Size { cols, rows }));
@@ -317,14 +359,14 @@ impl Core {
         }
     }
 
-    pub(super) fn read_holder(self: Arc<Self>, mut stream: UnixStream, instance: String, socket: PathBuf) {
+    fn read_holder(self: Arc<Self>, mut reader: BufReader<UnixStream>, instance: String, socket: PathBuf) {
         let ended =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.holder_frames(&mut stream, &instance)));
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.holder_frames(&mut reader, &instance)));
         if matches!(ended, Ok(Ok(true))) {
             return;
         }
         // Never leave the link open with nobody reading: the holder would wait on us.
-        let _ = stream.shutdown(std::net::Shutdown::Both);
+        let _ = reader.get_ref().shutdown(std::net::Shutdown::Both);
         // Only our reading failed (a panic, a bad frame): a holder still there takes us
         // back. Not while stopping: the goodbye holds `holder_start` until this link ends.
         let stopping = || self.lock().stopping || self.restart.load(std::sync::atomic::Ordering::SeqCst);
@@ -335,14 +377,20 @@ impl Core {
         // Kept to the end: dropping it wakes a goodbye, which must find the sweep below counted.
         let Some(link) = st.detach_holder(&instance) else { return };
         let current = link.current;
+        let pid = link.pid;
+        let cause = match &ended {
+            Ok(Ok(_)) => std::borrow::Cow::Borrowed("EOF"),
+            Ok(Err(error)) => format!("read error: {error}").into(),
+            Err(_) => "reader panic".into(),
+        };
         if relink {
             drop(st);
             // Fully closed first (its writer holds a copy): an older holder stuck
             // writing to us only lets go when our end is gone, not just shut down.
             drop(link);
-            drop(stream);
+            drop(reader);
             if let Ok(stream) = platform::connect(&socket) {
-                return self.relink(stream, &instance, &socket);
+                return self.relink(stream, &instance, &socket, pid, &cause);
             }
             st = self.lock();
         }
@@ -354,6 +402,10 @@ impl Core {
             .filter(|t| t.is_live() && t.holder.as_deref() == Some(instance.as_str()))
             .map(|t| t.id())
             .collect();
+        let expectation =
+            if !current && theirs.is_empty() && matches!(ended, Ok(Ok(_))) { "expected drain" } else { "unexpected" };
+        holder_log::ended(Some(pid), Some(&instance), cause, theirs.len(), expectation);
+        st.reg.holder_pids.remove(&instance);
         // Its programs may have outlived it (closing the PTY is only a hangup).
         self.sweep_in_background(theirs.iter().filter_map(|id| st.reg.terminals[id].scope.clone()).collect());
         for id in theirs {
@@ -371,7 +423,7 @@ impl Core {
     /// Takes over a holder that still answers after our reading of it failed. If
     /// that fails too (a panic replaying its tails), or keeps happening, it is left
     /// alone: its programs run on, for the next core start to adopt.
-    pub(super) fn relink(self: &Arc<Self>, stream: UnixStream, instance: &str, socket: &std::path::Path) {
+    fn relink(self: &Arc<Self>, stream: UnixStream, instance: &str, socket: &std::path::Path, pid: u32, cause: &str) {
         let last = self.lock().relinked.insert(instance.into(), Instant::now());
         let ours = stream.try_clone();
         // A holder that doesn't answer must not keep `holder_start` (runs, stops) waiting:
@@ -393,15 +445,18 @@ impl Core {
                     socket,
                     Some(answered)
                 ))),
-                Ok(Ok(_))
+                Ok(Ok(Some(_)))
             );
         if taken {
-            let _ = writeln!(io::stderr(), "core: lost the link to holder {instance}, reconnected");
+            holder_log::ended(Some(pid), Some(instance), format_args!("{cause}; reconnected"), 0, "unexpected");
             return;
         }
-        let _ = writeln!(
-            io::stderr(),
-            "core: lost the link to holder {instance} for good; its terminals wait for the next core start"
+        holder_log::ended(
+            Some(pid),
+            Some(instance),
+            format_args!("{cause}; relink failed; terminals wait for next core start"),
+            0,
+            "unexpected",
         );
         // Closed, so the holder sees us leave instead of waiting on a link nobody reads.
         if let Ok(ours) = ours {
@@ -413,8 +468,8 @@ impl Core {
     }
 
     /// Handles the holder's frames until it says goodbye (true) or the link ends (false).
-    pub(super) fn holder_frames(self: &Arc<Self>, stream: &mut UnixStream, instance: &str) -> io::Result<bool> {
-        while let Some((kind, id, payload)) = proto::read(stream)? {
+    fn holder_frames(self: &Arc<Self>, reader: &mut BufReader<UnixStream>, instance: &str) -> io::Result<bool> {
+        while let Some((kind, id, payload)) = proto::read(reader)? {
             let mut st = self.lock();
             match kind {
                 proto::OUTPUT => self.output(&mut st, id, &payload),
@@ -464,6 +519,9 @@ impl Core {
             (Ok(pid), Some(t)) if t.is_live() => {
                 let restarted = t.reason.is_some();
                 t.pid = Some(pid);
+                if let Some(resume) = &mut t.resume {
+                    resume.set_root(pid);
+                }
                 t.program_started_ms = Some(now_ms());
                 t.reason = None;
                 t.exit_code = None;

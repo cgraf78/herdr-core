@@ -23,6 +23,7 @@ pub(super) async fn terminal_attach(core: Ctx<'_>, p: AttachParams) -> Result<At
         observe: p.observe,
         resize_notifications: p.resize_notifications,
         quiet_human_release: p.quiet_human_release,
+        size_control: p.size_control,
         history: p.history,
         size: (p.cols, p.rows),
         display: p.display,
@@ -32,8 +33,9 @@ pub(super) async fn terminal_attach(core: Ctx<'_>, p: AttachParams) -> Result<At
     Ok(AttachResult {
         channel,
         terminal: Public(record(core, id)?),
-        resize_notifications: p.observe && p.resize_notifications,
+        resize_notifications: p.observe && p.resize_notifications && !p.size_control,
         automatic_input: true,
         quiet_human_release: p.quiet_human_release.then_some(!p.observe),
+        size_control: p.size_control,
     })
 }

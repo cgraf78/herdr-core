@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::{Notify, oneshot};
 
+mod holder_log;
 mod holders;
 mod persistence;
 use persistence::StateWriter;
@@ -36,6 +37,9 @@ pub(crate) struct TestObservations {
 pub struct Core {
     pub(crate) activity_epoch: String,
     pub info: CoreInfo,
+    pub(crate) network: Mutex<Option<Arc<crate::network::Network>>>,
+    pub(crate) network_enrollment: crate::network::Enrollment,
+    pub(crate) network_login: crate::network::LoginFlow,
     pub login_session: Option<platform::LoginSession>,
     pub started: Instant,
     pub stop: Notify,
@@ -83,6 +87,8 @@ pub struct State {
     pub last_send: HashMap<(String, u32), u64>,
     /// Waits in progress by (caller, terminal): a parent waiting needs no note.
     pub waiting: HashMap<(String, u32), usize>,
+    /// Waited runs holding their `--rm` terminal through output collection.
+    pub waited_removals: HashSet<u32>,
     /// A message was typed into this agent while it worked (so it sits in its
     /// queue) and no wait of its has returned since: who sent it.
     pub messages: HashMap<u32, Option<String>>,
@@ -122,9 +128,13 @@ pub struct State {
     pub relayed: HashMap<(usize, u32), crate::remote::Relayed>,
     /// Cores that dialed in, by id (kept), and the line to each while connected.
     pub peers: std::collections::BTreeMap<String, crate::remote::Peer>,
-    pub peer_lines: HashMap<String, (usize, Arc<crate::remote::Line>)>,
+    pub peer_lines: HashMap<String, (Arc<crate::wire::Conn>, Arc<crate::remote::Line>)>,
     /// Notes from other machines for parents here, until typed.
-    pub afar_notes: HashMap<u32, Vec<String>>,
+    pub afar_notes: HashMap<u32, Vec<crate::notes::AfarNote>>,
+    /// Monotonic sequence number for queued `afar_notes`.
+    pub next_note_seq: u64,
+    /// Active network id, mirrored here so state-locked paths never acquire `core.network`.
+    pub network_id: Option<[u8; 32]>,
     /// Provisional callback grants: (parent, machine) -> (runs pending, keep after failure).
     pub afar_runs: HashMap<(u32, String), (usize, bool)>,
     /// What a machine must hear once its line is back (a parent here finished).
@@ -136,6 +146,8 @@ pub struct State {
     /// Each connected machine's terminals as seen from here, kept current by
     /// its events: machine id -> address (`rohan/t7`) -> record.
     pub mirrors: HashMap<String, std::collections::BTreeMap<String, serde_json::Value>>,
+    /// Approximate retained JSON bytes per machine mirror (capped per machine).
+    pub mirror_bytes: HashMap<String, usize>,
     /// Puts arriving in pieces from other cores, by transfer handle.
     pub puts: HashMap<String, crate::put::Transfer>,
 }
@@ -217,6 +229,47 @@ impl Link {
     }
 }
 
+#[cfg(debug_assertions)]
+thread_local! {
+    static STATE_LOCK_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Returns `true` if the current thread currently holds `Core`'s state lock.
+/// Used by debug assertions to enforce the global `network.view` -> `core.state` lock order.
+pub(crate) fn holding_state_lock() -> bool {
+    #[cfg(debug_assertions)]
+    {
+        STATE_LOCK_DEPTH.with(|depth| depth.get() > 0)
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        false
+    }
+}
+
+/// Guard for `Core.state` that tracks lock nesting in debug builds to catch lock-order inversions.
+pub struct StateGuard<'a>(MutexGuard<'a, State>);
+
+impl std::ops::Deref for StateGuard<'_> {
+    type Target = State;
+    fn deref(&self) -> &State {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for StateGuard<'_> {
+    fn deref_mut(&mut self) -> &mut State {
+        &mut self.0
+    }
+}
+
+#[cfg(debug_assertions)]
+impl Drop for StateGuard<'_> {
+    fn drop(&mut self) {
+        STATE_LOCK_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
 const SAVE_SOON: Duration = Duration::from_secs(2);
 /// At most one reconnect per holder in this long: a failure that comes back is not retried.
 const RELINK_GAP: Duration = Duration::from_secs(5);
@@ -254,6 +307,7 @@ impl Core {
                 fg.agent = crate::detect::identify(fg);
             }
         }
+        crate::resume::prepare_state(&paths.state, &mut reg);
         let docs_path = paths.state.join("docs.json");
         let docs = read_state(&docs_path).unwrap_or_else(|e| {
             let _ = writeln!(io::stderr(), "core: cannot load documents, starting empty: {e}");
@@ -263,12 +317,16 @@ impl Core {
             Default::default()
         });
         std::fs::create_dir_all(paths.state.join("screens"))?;
-        let machines = read_state(&paths.state.join("machines.json"))?;
+        let mut machines: Vec<crate::machines::Machine> = read_state(&paths.state.join("machines.json"))?;
+        machines.retain(|machine| !machine.is_network());
         let peers = read_state(&paths.state.join("peers.json"))?;
         let (jobs, jobs_rx) = tokio::sync::mpsc::unbounded_channel();
         let core = Arc::new(Core {
             activity_epoch,
             info,
+            network: Default::default(),
+            network_enrollment: Default::default(),
+            network_login: Default::default(),
             login_session: platform::login_session(),
             started: Instant::now(),
             stop: Notify::new(),
@@ -298,16 +356,16 @@ impl Core {
         crate::config::load(&self.paths.config).unwrap_or_default()
     }
 
-    pub fn headless(&self) -> (u16, u16) {
-        self.settings().headless().unwrap_or((200, 120))
-    }
-
     pub fn history_bytes(&self) -> usize {
         self.settings().history_bytes()
     }
 
-    pub fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    /// Global lock order: `network.view` MUST always be acquired before `core.state`.
+    pub fn lock(&self) -> StateGuard<'_> {
+        let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        #[cfg(debug_assertions)]
+        STATE_LOCK_DEPTH.with(|depth| depth.set(depth.get() + 1));
+        StateGuard(guard)
     }
 
     pub(crate) fn snapshot_path(&self, id: u32) -> PathBuf {
@@ -331,7 +389,8 @@ impl Core {
     /// Queue under Core.state so hostname refresh, rename and removal persist
     /// in their observed order. The writer performs all filesystem IO.
     pub(crate) fn save_machines(&self, st: &State) {
-        self.machines_writer.save(serde_json::to_vec_pretty(&st.machines).expect("machines serialize"));
+        let ssh: Vec<_> = st.machines.iter().filter(|m| !m.is_network()).collect();
+        self.machines_writer.save(serde_json::to_vec_pretty(&ssh).expect("machines serialize"));
     }
 
     pub(crate) async fn flush_machines(&self) -> Result<(), crate::rpc::RpcError> {
@@ -394,6 +453,10 @@ impl Core {
         }
     }
 
+    /// Snapshot the active Network handle without retaining the mutex across calls.
+    pub(crate) fn network(&self) -> Option<Arc<crate::network::Network>> {
+        self.network.lock().unwrap().clone()
+    }
     /// A program ended: record it, keep its final screen on disk, let the holder forget it.
     pub fn finish(&self, st: &mut State, id: u32, exit: Exit) {
         let reason = finish_reason(st.killing.contains(&id), st.stopping, platform::host_shutdown_in_progress());
@@ -424,6 +487,9 @@ impl Core {
             _ => None,
         });
         if let Some(t) = st.reg.terminals.get_mut(&id) {
+            if let Some(resume) = &mut t.resume {
+                crate::resume::remove_launch(&self.paths.state, resume.launch.take().as_deref());
+            }
             t.first_task_turn = None;
             t.ended_by = ended_by.clone();
             let change = crate::status::reset(t);
@@ -468,9 +534,15 @@ impl Core {
         {
             let _ = writeln!(io::stderr(), "core: cannot save screen of {}: {e}", crate::terminals::address(id));
         }
-        // `--rm`: gone now, unless its parent is waiting for the exit code.
+        // `--rm`: gone now, unless a run or its parent is waiting for the result.
         let rm = st.reg.terminals.get(&id).is_some_and(|t| {
-            !t.is_live() && t.rm && !t.parent.as_ref().is_some_and(|p| st.waiting.contains_key(&(p.clone(), id)))
+            !t.is_live()
+                && t.rm
+                && !st.waited_removals.contains(&id)
+                && !t
+                    .parent
+                    .as_ref()
+                    .is_some_and(|p| st.waiting.contains_key(&(crate::remote::stable_address(st, p), id)))
         });
         if rm {
             self.remove(st, id);
@@ -482,7 +554,9 @@ impl Core {
     /// at startup and on every list, so a quiet core keeps nothing too long.
     pub fn prune(&self, st: &mut State) {
         for gone in st.reg.expired(now_ms()) {
-            self.remove(st, gone);
+            if !st.waited_removals.contains(&gone) {
+                self.remove(st, gone);
+            }
         }
     }
 
@@ -570,6 +644,11 @@ impl Core {
         {
             let mut st = self.lock();
             for &id in ids {
+                if st.killing.contains(&id)
+                    && let Some(resume) = st.reg.terminals.get_mut(&id).and_then(|t| t.resume.take())
+                {
+                    crate::resume::remove_launch(&self.paths.state, resume.launch.as_deref());
+                }
                 if st
                     .reg
                     .terminals
@@ -625,7 +704,11 @@ impl Core {
                     });
                     // The welcome may be unreadable (the reason relink failed).
                     // Shutdown needs no inventory: the holder ends its own programs.
-                    let hello = proto::json_frame(proto::HELLO, 0, &proto::Hello { version: proto::VERSION });
+                    let hello = proto::json_frame(
+                        proto::HELLO,
+                        0,
+                        &proto::Hello { version: proto::VERSION, tail_offsets: true },
+                    );
                     if io::Write::write_all(&mut stream, &hello).is_ok()
                         && io::Write::write_all(&mut stream, &proto::json_frame(proto::GOODBYE, 0, &mode)).is_ok()
                     {

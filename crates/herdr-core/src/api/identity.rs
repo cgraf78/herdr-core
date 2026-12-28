@@ -10,6 +10,7 @@ pub(super) async fn hello(core: Ctx<'_>, p: HelloParams) -> Result<HelloResult, 
     }
     let (keeps_running_after_logout, logout_linger_user) = crate::platform::logout_linger();
     Ok(HelloResult {
+        stream_session: None,
         generation: GENERATION,
         version: version(),
         core: core.info.observed(),

@@ -3,9 +3,14 @@
 use super::*;
 
 impl Line {
-    pub(super) fn new(frames: mpsc::UnboundedSender<Vec<u8>>, hello: &Value) -> Arc<Line> {
+    pub(super) fn new(
+        frames: mpsc::UnboundedSender<Vec<u8>>,
+        hello: &Value,
+        network_peer: Option<crate::network::Peer>,
+    ) -> Arc<Line> {
         let features = hello["features"].as_array().into_iter().flatten();
         Arc::new(Line {
+            network_peer,
             features: features.filter_map(|f| f.as_str().map(String::from)).collect(),
             frames,
             closed: AtomicBool::new(false),
@@ -19,6 +24,9 @@ impl Line {
     }
 
     pub(super) fn close(&self) {
+        if let Some(peer) = &self.network_peer {
+            peer.finish();
+        }
         let mut pending = lock(&self.pending);
         self.closed.store(true, Ordering::Relaxed);
         pending.clear();
@@ -28,12 +36,13 @@ impl Line {
     pub(super) fn take_reply(&self, mut reply: Value) {
         let Some((waiter, sink)) = reply["id"].as_u64().and_then(|id| lock(&self.pending).remove(&id)) else { return };
         if let (Some((sink, required)), Some(there)) = (sink, reply["result"]["channel"].as_u64()) {
-            let lost = if required.resize && reply["result"]["resize_notifications"] != true {
+            let supported =
+                |feature: &str| self.features.iter().any(|f| f == feature) && reply["result"][feature] == true;
+            let lost = if required.size_control && !supported("size_control") {
+                Some(SIZE_CONTROL_LOST)
+            } else if required.resize && !supported("resize_notifications") {
                 Some(RESIZE_LOST)
-            } else if required.quiet
-                && (!self.features.iter().any(|f| f == "quiet_human_release")
-                    || reply["result"]["quiet_human_release"] != true)
-            {
+            } else if required.quiet && !supported("quiet_human_release") {
                 Some(QUIET_LOST)
             } else {
                 None
@@ -43,7 +52,8 @@ impl Line {
                 reply =
                     crate::rpc::response(reply["id"].clone(), Err(RpcError::new("unavailable", lost, "attach again")));
             } else {
-                lock(&self.streams).insert(there as u32, sink);
+                lock(&self.streams)
+                    .insert(there as u32, Stream { sink, remote_cols: None, size_control: supported("size_control") });
             }
         }
         let _ = waiter.send(reply);
@@ -53,7 +63,7 @@ impl Line {
         let _ = self.frames.send(wire::encode(0, wire::DATA, message.to_string().as_bytes()));
     }
 
-    /// A call that gets `deadline` to answer: a stuck machine never holds us.
+    /// A call bounded by its deadline and the line's health.
     pub async fn call(
         &self,
         machine: &str,
@@ -71,7 +81,7 @@ impl Line {
         machine: &str,
         method: &str,
         params: Value,
-        sink: Option<(Sink, Required)>,
+        sink: Option<StreamSink>,
         deadline: Duration,
     ) -> Result<Value, RpcError> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
@@ -83,7 +93,6 @@ impl Line {
                 wire::MAX_PAYLOAD >> 20
             )));
         }
-        let (tx, rx) = oneshot::channel();
         let lost = || {
             RpcError::new(
                 "unavailable",
@@ -91,6 +100,7 @@ impl Line {
                 "it may have happened there; check, then retry",
             )
         };
+        let (tx, rx) = oneshot::channel();
         {
             let mut pending = lock(&self.pending);
             if self.closed.load(Ordering::Relaxed) {
@@ -101,6 +111,8 @@ impl Line {
         let _asked = Asked { line: self, id };
         self.frames.send(wire::encode(0, wire::DATA, req.as_bytes())).map_err(|_| lost())?;
         let reply = tokio::select! {
+            biased;
+            () = crate::server::request_cancelled() => return Err(crate::server::cancelled()),
             reply = tokio::time::timeout(deadline, rx) => reply.map_err(|_| {
                 RpcError::new(
                     "unavailable",
@@ -112,7 +124,6 @@ impl Line {
                     },
                 )
             })?,
-            err = crate::server::send_cancelled(), if method == "terminal.send" => return Err(err),
         };
         let reply = reply.map_err(|_| lost())?;
         match reply.get("error") {

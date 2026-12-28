@@ -7,6 +7,16 @@ use std::io;
 /// metadata. Windows retains its established metadata/absence behaviour.
 #[cfg(target_os = "linux")]
 pub fn observe_foreground(pid: i32) -> io::Result<Option<Foreground>> {
+    observe_foreground_with_cwd(pid, || None)
+}
+
+/// Like [`observe_foreground`], falling back to a terminal-reported working
+/// directory on Linux only when `/proc/{pid}/cwd` fails with `PermissionDenied`.
+#[cfg(target_os = "linux")]
+pub fn observe_foreground_with_cwd(
+    pid: i32,
+    reported_cwd: impl FnOnce() -> Option<String>,
+) -> io::Result<Option<Foreground>> {
     let root = std::path::PathBuf::from(format!("/proc/{pid}"));
     let read = || -> io::Result<Foreground> {
         let name = std::fs::read_to_string(root.join("comm"))?;
@@ -20,7 +30,14 @@ pub fn observe_foreground(pid: i32) -> io::Result<Option<Foreground>> {
             .filter(|a| !a.is_empty())
             .map(|a| String::from_utf8_lossy(a).into_owned())
             .collect();
-        let cwd = std::fs::read_link(root.join("cwd"))?.display().to_string();
+        let cwd = match read_process_cwd(pid) {
+            Ok(cwd) => cwd,
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => match reported_cwd() {
+                Some(cwd) => cwd,
+                None => return Err(error),
+            },
+            Err(error) => return Err(error),
+        };
         let mut fg = Foreground { pid, name: name.trim_end().into(), argv, cwd, started: None, agent: None };
         fg.agent = crate::detect::identify(&fg);
         Ok(fg)
@@ -36,6 +53,16 @@ pub fn observe_foreground(pid: i32) -> io::Result<Option<Foreground>> {
         }
         Err(error) => Err(error),
     }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn process_cwd(pid: i32) -> Option<String> {
+    read_process_cwd(pid).ok()
+}
+
+#[cfg(target_os = "linux")]
+fn read_process_cwd(pid: i32) -> io::Result<String> {
+    std::fs::read_link(format!("/proc/{pid}/cwd")).map(|path| path.display().to_string())
 }
 
 /// The validation seam keeps proc reads separate from incarnation decisions.
@@ -89,6 +116,19 @@ pub fn observe_foreground(pid: i32) -> io::Result<Option<Foreground>> {
     Ok(windows_about(pid))
 }
 
+#[cfg(windows)]
+pub fn observe_foreground_with_cwd(
+    pid: i32,
+    _reported_cwd: impl FnOnce() -> Option<String>,
+) -> io::Result<Option<Foreground>> {
+    observe_foreground(pid)
+}
+
+#[cfg(windows)]
+pub(crate) fn process_cwd(pid: i32) -> Option<String> {
+    windows_about(pid).map(|p| p.cwd)
+}
+
 #[cfg(target_os = "macos")]
 pub fn observe_foreground(pid: i32) -> io::Result<Option<Foreground>> {
     if let Some(fg) = macos_about(pid) {
@@ -103,6 +143,25 @@ pub fn observe_foreground(pid: i32) -> io::Result<Option<Foreground>> {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub fn observe_foreground_with_cwd(
+    pid: i32,
+    _reported_cwd: impl FnOnce() -> Option<String>,
+) -> io::Result<Option<Foreground>> {
+    observe_foreground(pid)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn process_cwd(pid: i32) -> Option<String> {
+    let mut vnode: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+    if unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDVNODEPATHINFO, 0, (&raw mut vnode).cast(), size) } != size {
+        return None;
+    }
+    let path = unsafe { std::ffi::CStr::from_ptr(vnode.pvi_cdir.vip_path.as_ptr().cast()) };
+    Some(path.to_string_lossy().into_owned())
+}
+
 /// A pseudo console has no foreground group: this is the terminal's first
 /// process, with the folder and command line Windows keeps in its memory.
 /// None for a 32-bit process, whose own copy of them lives elsewhere.
@@ -112,10 +171,9 @@ fn windows_about(pid: i32) -> Option<Foreground> {
     use std::mem::{MaybeUninit, size_of};
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
-    use windows_sys::Win32::Foundation::{HANDLE, LocalFree, UNICODE_STRING};
+    use windows_sys::Win32::Foundation::{HANDLE, UNICODE_STRING};
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::*;
-    use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
 
     let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, 0, pid as u32) };
     if raw.is_null() {
@@ -158,20 +216,11 @@ fn windows_about(pid: i32) -> Option<Foreground> {
     let image = String::from_utf16(&text(params.ImagePathName)?).ok()?;
     let name = image.rsplit('\\').next().unwrap_or(&image).to_string();
 
-    let mut line = text(params.CommandLine)?;
-    line.push(0);
-    let mut argc = 0;
-    let list = unsafe { CommandLineToArgvW(line.as_ptr(), &mut argc) };
-    if list.is_null() {
-        return None;
-    }
-    let argv = (0..argc as usize)
-        .map(|i| unsafe {
-            let arg = *list.add(i);
-            String::from_utf16_lossy(std::slice::from_raw_parts(arg, (0..).take_while(|&n| *arg.add(n) != 0).count()))
-        })
+    let argv = crate::platform::split_command_line(text(params.CommandLine)?)
+        .ok()?
+        .into_iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
-    unsafe { LocalFree(list.cast()) };
     let mut fg = Foreground { pid, name, argv, cwd, started: None, agent: None };
     fg.agent = crate::detect::identify(&fg);
     Some(fg)
@@ -185,14 +234,9 @@ fn macos_about(pid: i32) -> Option<Foreground> {
         return None;
     }
     let name = String::from_utf8_lossy(&name[..n as usize]).into_owned();
-    let mut vnode: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
-    let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
-    if unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDVNODEPATHINFO, 0, (&raw mut vnode).cast(), size) } != size {
-        return None;
-    }
-    let path = unsafe { std::ffi::CStr::from_ptr(vnode.pvi_cdir.vip_path.as_ptr().cast()) };
+    let cwd = process_cwd(pid)?;
     let (argv, _) = procargs(pid)?;
-    let mut fg = Foreground { pid, name, argv, cwd: path.to_string_lossy().into_owned(), started: None, agent: None };
+    let mut fg = Foreground { pid, name, argv, cwd, started: None, agent: None };
     fg.agent = crate::detect::identify(&fg);
     Some(fg)
 }

@@ -40,7 +40,7 @@ async fn framed_old_and_mixed_peers_strip_optional_facts_without_touching_opaque
     {
         let (core, machine, root) = fixture();
         let (frames, mut rx) = mpsc::unbounded_channel();
-        let line = Line::new(frames, &json!({"generation":1,"features":features}));
+        let line = Line::new(frames, &json!({"generation":1,"features":features}), None);
         core.lock().lines.insert(machine.id.clone(), super::super::LineState::Connected(line.clone()));
         let record = json!({"address":"t1","state":"live","status":{"state":"working"},"records":{},"reported":true,
             "repository":{"core_id":"origin","branch":"main"},"activity":{"core_id":"origin","scope":1},

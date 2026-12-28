@@ -4,7 +4,7 @@ use super::*;
 fn quiet_release_needs_request_nonobserver_and_both_confirmations() {
     for feature in [false, true] {
         let (frames, _rx) = mpsc::unbounded_channel();
-        let line = Line::new(frames, &json!({"features":if feature {vec!["quiet_human_release"]} else {vec![]}}));
+        let line = Line::new(frames, &json!({"features":if feature {vec!["quiet_human_release"]} else {vec![]}}), None);
         for requested in [false, true] {
             for observe in [false, true] {
                 let mut params = json!({"quiet_human_release":requested,"observe":observe});
@@ -25,7 +25,8 @@ async fn lost_quiet_contract_is_rejected_before_mapping_resumed_output() {
     for feature in [false, true] {
         for confirmed in [false, true] {
             let (frames, mut rx) = mpsc::unbounded_channel();
-            let line = Line::new(frames, &json!({"features":if feature {vec!["quiet_human_release"]} else {vec![]}}));
+            let line =
+                Line::new(frames, &json!({"features":if feature {vec!["quiet_human_release"]} else {vec![]}}), None);
             let conn = Arc::new(Conn::default());
             conn.with(|out| out.open_paused(7));
             let calling = line.clone();
@@ -87,13 +88,14 @@ async fn a_false_quiet_contract_stays_false_after_a_capable_reconnect() {
     };
     let conn = Arc::new(Conn::default());
     conn.with(|out| out.open(7));
+    conn.outbox().set_relayed(7, true);
     let (old_frames, _old_rx) = mpsc::unbounded_channel();
     core.lock().relayed.insert(
         (conn_key(&conn), 7),
         Relayed {
             automatic_input: false,
             quiet_human_release: false,
-            line: Line::new(old_frames, &json!({})),
+            line: Line::new(old_frames, &json!({}), None),
             there: 9,
             conn: conn.clone(),
             machine: machine.id.clone(),
@@ -104,7 +106,7 @@ async fn a_false_quiet_contract_stays_false_after_a_capable_reconnect() {
         },
     );
     let (frames, mut rx) = mpsc::unbounded_channel();
-    let line = Line::new(frames, &json!({"features":["quiet_human_release"]}));
+    let line = Line::new(frames, &json!({"features":["quiet_human_release"]}), None);
     let task = tokio::spawn(reattach(core.clone(), machine, line.clone()));
     let request = rx.recv().await.unwrap();
     let request: Value = serde_json::from_slice(&request[wire::HEADER..]).unwrap();

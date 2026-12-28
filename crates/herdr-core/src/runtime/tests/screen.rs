@@ -153,13 +153,13 @@ fn a_viewers_paint_replays_native_status_never_inferred() {
     core.inferred_status(&mut core.lock(), id, Some(("working", None)));
     {
         let st = core.lock();
-        let paint = crate::viewers::first_paint(&st, id, 0);
+        let paint = crate::viewers::first_paint(&st, id, 0, false);
         assert!(!paint.windows(4).any(|w| w == b"7501"), "inference is never replayed as OSC");
     }
     core.output(&mut core.lock(), id, b"\x1b]7501;state=done:id=sub\x1b\\");
     {
         let st = core.lock();
-        let paint = crate::viewers::first_paint(&st, id, 0);
+        let paint = crate::viewers::first_paint(&st, id, 0, false);
         assert!(paint.windows(4).any(|w| w == b"7501"), "native records still reach a new viewer");
     }
     drop(core);
