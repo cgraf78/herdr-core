@@ -79,7 +79,7 @@ impl<'a> Budget<'a> {
             let mut stdout = child.stdout.take().expect("piped stdout");
             let mut stderr = child.stderr.take().expect("piped stderr");
             crate::platform::repository_pipes(&stdout, &stderr)?;
-            let until = self.deadline.min(Instant::now() + Duration::from_secs(1));
+            let until = self.deadline;
             let mut bytes = Vec::new();
             let (mut out_done, mut err_done) = (false, false);
             loop {

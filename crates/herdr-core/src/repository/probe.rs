@@ -76,10 +76,13 @@ impl Probe {
         let result = observe(repo, &mut budget, &mut files)
             .or_else(|e| if budget.spawn_failed { loose_head(repo) } else { Err(e) });
         self.processes = budget.processes;
-        // Record even a failed probe, avoiding repeated expensive config failures every tick.
+        // Record even a failed probe, avoiding repeated expensive config failures every tick,
+        // but let transient subprocess timeouts retry on the next scheduled poll.
         self.stamps = stamps(files)?;
-        if let Ok(facts) = &result {
-            self.facts = Some(facts.clone());
+        match &result {
+            Ok(facts) => self.facts = Some(facts.clone()),
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => self.checked = None,
+            Err(_) => {}
         }
         result
     }

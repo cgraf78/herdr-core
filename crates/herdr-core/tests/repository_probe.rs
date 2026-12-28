@@ -390,3 +390,56 @@ exec '{real}' "$@"
         "every child needs the unconditional transport restriction: {policy}"
     );
 }
+
+#[test]
+fn subprocess_timeout_is_not_cached_for_the_recheck_window() {
+    use std::os::unix::fs::PermissionsExt;
+    if let Some(home) = std::env::var_os("C3_PROBE_TIMEOUT_ROOT") {
+        let home = std::path::PathBuf::from(home);
+        let repository = discover(&home.join("acme-shop"), None).unwrap().repository.unwrap();
+        let mut probe = Probe::new(home, None);
+        let now = Instant::now();
+        let first = probe.refresh(&repository, now).unwrap_err();
+        assert_eq!(first.kind(), std::io::ErrorKind::TimedOut, "expected first probe to time out: {first}");
+        let second = probe.refresh(&repository, now + Duration::from_secs(5)).unwrap();
+        assert_eq!(second.branch.as_deref(), Some("main"));
+        assert!(probe.processes() > 0, "retry after timeout must spawn git again");
+        return;
+    }
+    let s = session();
+    let _root = repo(&s);
+    let real =
+        std::env::split_paths(&std::env::var_os("PATH").unwrap()).map(|p| p.join("git")).find(|p| p.is_file()).unwrap();
+    let bin = s.root.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let shim = bin.join("git");
+    fs::write(
+        &shim,
+        format!(
+            r#"#!/bin/sh
+if [ ! -e '{home}/timed-out-once' ]; then
+    : > '{home}/timed-out-once'
+    exec /bin/sleep 5
+fi
+exec '{real}' "$@"
+"#,
+            home = s.root.display(),
+            real = real.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+    let output = s
+        .program(std::env::current_exe().unwrap())
+        .args(["--exact", "subprocess_timeout_is_not_cached_for_the_recheck_window"])
+        .env("C3_PROBE_TIMEOUT_ROOT", &s.root)
+        .env("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
