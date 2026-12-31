@@ -321,7 +321,9 @@ relink) rebuilds every screen from the retained tail. Inference survives it:
 
 ## Fork version and updates
 
-This build is `0.1.23+followcat.2` — `0.1.23` plus SemVer build metadata.
+This build is `0.1.23+followcat.2.local` — `0.1.23` plus SemVer build metadata.
+The `.local` suffix distinguishes this temporary build from the canonical fork
+release.
 The metadata preserves the stable upstream version's precedence for clients
 and works everywhere the version appears (`hc --version`, `server.status`,
 `hello`) and in `hc update --from <binary>`. Earlier fork builds used

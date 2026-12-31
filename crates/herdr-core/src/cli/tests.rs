@@ -232,6 +232,10 @@ fn older_compares_fork_versions_by_their_base_release() {
     assert!(older(metadata, "hc 0.1.24"));
     assert!(older(metadata, "hc 0.1.24+followcat.1"));
     assert!(!older("hc 0.1.24", metadata));
+    let temporary = "hc 0.1.23+followcat.2.local";
+    assert!(!older(temporary, metadata));
+    assert!(!older(metadata, temporary));
+    assert!(older(temporary, "hc 0.1.24"));
 }
 
 #[test]
@@ -239,6 +243,7 @@ fn release_version_rejects_both_fork_suffix_formats() {
     assert_eq!(release_version("0.1.23").unwrap(), "0.1.23");
     assert!(release_version("0.1.23-followcat.1").is_err());
     assert!(release_version("0.1.23+followcat.2").is_err());
+    assert!(release_version("0.1.23+followcat.2.local").is_err());
 }
 
 #[test]
